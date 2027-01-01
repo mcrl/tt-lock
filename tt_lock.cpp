@@ -1,100 +1,166 @@
+#include <cerrno>
+#include <csignal>
+#include <cstdlib>
+#include <ctime>
+#include <fcntl.h>
+#include <glob.h>
 #include <iostream>
-#include <fstream>
-#include <string>
-#include <sstream>
-#include <vector>
+#include <limits.h>
+#include <pwd.h>
 #include <set>
-#include <unistd.h>     // For getpid(), sleep(), access()
-#include <fcntl.h>      // For open(), fcntl() or flock()
-#include <sys/file.h>   // For flock()
-#include <cstdlib>      // For getenv(), system()
-#include <ctime>        // For time()
-#include <glob.h>       // For glob()
-#include <pwd.h>        // For getpwuid()
-#include <csignal>      // For signal handling
+#include <sstream>
+#include <string>
+#include <system_error>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
-// --- Constants ---
-const std::string LOCK_DIR = "/tmp";
-const std::set<int> DEVICE_IDS = {0, 1, 2, 3};
-const int LOCK_WAIT_SECONDS = 5;
-const std::string RESET_COMMAND = "tt-smi -r";
+#ifndef TT_LOCK_DIR
+#define TT_LOCK_DIR "/tmp"
+#endif
 
-// Struct to hold lock info and file descriptor
-struct DeviceLock {
-    int device_id = -1;
-    int fd = -1; // File descriptor
-    std::string path;
-};
+static const std::set<int> DEVICE_IDS = {0, 1, 2, 3};
+static constexpr int LOCK_WAIT_SECONDS = 5;
+static const char* RESET_COMMAND = "tt-smi -r";
 
-std::vector<DeviceLock> acquired_locks;
+static std::string get_username();
 
-// Function Prototypes
-void release_locks();
-void perform_reset(const std::set<int>& devices);
-std::vector<std::string> glob_pattern(const std::string& pattern);
-std::string get_username();
-void signal_handler(int signum);
-
-// Signal handler for cleanup
-void signal_handler(int signum) {
-    std::cerr << "\nReceived signal " << signum << ". Cleaning up locks..." << std::endl;
-    release_locks();
-    exit(1);
+[[noreturn]] static void fail(const std::string& operation) {
+    throw std::system_error(errno, std::generic_category(), operation);
 }
 
-// --- Core Lock Class (RAII for automatic release) ---
+// flock is on the permanent guard, never on the per-PID status file.
+// Open read-only so users sharing a sticky /tmp need no write access.
+static int open_guard(const std::string& path) {
+    constexpr int flags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
+    int fd = open(path.c_str(), flags);
+    if (fd < 0 && errno == ENOENT) {
+        fd = open(path.c_str(), flags | O_CREAT | O_EXCL, 0444);
+        if (fd < 0 && errno == EEXIST) {
+            fd = open(path.c_str(), flags);
+        } else if (fd >= 0 && fchmod(fd, 0444) < 0) {
+            int error = errno;
+            close(fd);
+            throw std::system_error(error, std::generic_category(), path);
+        }
+    }
+    if (fd < 0) fail(path);
+    struct stat st {};
+    if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        throw std::runtime_error("Invalid device guard: " + path);
+    }
+    return fd;
+}
+
+static bool has_marker(const std::string& pattern) {
+    glob_t files {};
+    int status = glob(pattern.c_str(), GLOB_ERR, nullptr, &files);
+    globfree(&files);
+    if (status != 0 && status != GLOB_NOMATCH) {
+        throw std::runtime_error("Cannot check device markers: " + pattern);
+    }
+    return status == 0;
+}
+
+struct DeviceLock {
+    int fd = -1;
+    char marker[PATH_MAX] {};
+    volatile std::sig_atomic_t owner = 0;
+
+    bool try_acquire(int device_id) {
+        std::string prefix = TT_LOCK_DIR "/tt_lock_" + std::to_string(device_id);
+        fd = open_guard(prefix + ".guard");
+        if (flock(fd, LOCK_EX | LOCK_NB) < 0) {
+            if (errno == EWOULDBLOCK) return false;
+            fail("flock");
+        }
+        // Also wait for active markers from legacy clients during rollout.
+        if (has_marker(prefix + "_*.lock")) return false;
+
+        const auto pid = getpid();
+        std::string path = prefix + "_" + std::to_string(pid) + ".lock";
+        if (path.size() >= sizeof(marker)) throw std::runtime_error("Marker path too long");
+        path.copy(marker, path.size());
+        marker[path.size()] = '\0';
+        std::string content = std::to_string(pid) + "," +
+                              std::to_string(time(nullptr)) + "," + get_username();
+        int status_fd = open(marker, O_CREAT | O_WRONLY | O_EXCL | O_CLOEXEC, 0644);
+        if (status_fd < 0) fail(path);
+        owner = pid;
+        ssize_t written = write(status_fd, content.data(), content.size());
+        if (close(status_fd) < 0 || written != static_cast<ssize_t>(content.size())) {
+            throw std::runtime_error("Cannot write device marker: " + path);
+        }
+        return true;
+    }
+
+    void release() {
+        if (owner == getpid()) {
+            unlink(marker);
+            owner = 0;
+        }
+        if (fd >= 0) {
+            close(fd);
+            fd = -1;
+        }
+    }
+
+    ~DeviceLock() { release(); }
+};
+
+static DeviceLock locks[4];
+
+static void release_locks() {
+    for (auto& lock : locks) lock.release();
+}
+
+static void signal_handler(int signum) {
+    // No streams, heap operations or destructors in the signal handler.
+    for (auto& lock : locks) {
+        if (lock.owner == getpid()) unlink(lock.marker);
+    }
+    _exit(128 + signum);
+}
+
+static void acquire_locks(const std::set<int>& devices) {
+    while (true) {
+        int busy = -1;
+        for (int id : devices) {
+            if (!locks[id].try_acquire(id)) {
+                busy = id;
+                break;
+            }
+        }
+        if (busy == -1) return;
+        release_locks();
+        std::cout << "Waiting for lock on device " << busy << "..." << std::endl;
+        sleep(LOCK_WAIT_SECONDS);
+    }
+}
+
 class TTLockGuard {
 public:
     TTLockGuard() {
-        // Setup signal handlers for clean shutdown
         signal(SIGTERM, signal_handler);
         signal(SIGINT, signal_handler);
-        
-        // 1. Check/Validate TT_VISIBLE_DEVICES
-        std::set<int> devices_to_lock;
-        try {
-            devices_to_lock = check_tt_visible_devices();
-        } catch (const std::runtime_error& e) {
-            std::cerr << "Error: " << e.what() << std::endl;
-            exit(1);
-        }
-
-        // 2. Check for TT_RESET=1 and perform conditional reset
-        if (getenv("TT_RESET") && std::string(getenv("TT_RESET")) == "1") {
-            std::cout << "TT_RESET=1 detected. Waiting for all locks (0-3) to be free for reset..." << std::endl;
-            
-            // Wait for all devices to be free before reset
-            bool all_free = false;
-            while (!all_free) {
-                all_free = true;
-                for (int device_id : DEVICE_IDS) {
-                    std::string pattern = LOCK_DIR + "/tt_lock_" + std::to_string(device_id) + "_*.lock";
-                    std::vector<std::string> existing_locks = glob_pattern(pattern);
-                    if (!existing_locks.empty()) {
-                        all_free = false;
-                        break;
-                    }
-                }
-                
-                if (!all_free) {
-                    std::cout << "Waiting for all devices to be free for reset..." << std::endl;
-                    sleep(LOCK_WAIT_SECONDS);
-                }
+        const auto devices = check_tt_visible_devices();
+        const char* reset = getenv("TT_RESET");
+        if (reset && std::string(reset) == "1") {
+            acquire_locks(DEVICE_IDS);
+            // Let the reset process retain the guards if its parent exits.
+            for (const auto& lock : locks) {
+                if (fcntl(lock.fd, F_SETFD, 0) < 0) fail("inherit reset guard");
             }
-            
-            perform_reset(DEVICE_IDS);
+            if (system(RESET_COMMAND) != 0) {
+                throw std::runtime_error("Device reset failed");
+            }
+            release_locks();
         }
-
-        // 3. Acquire Locks
-        for (int id : devices_to_lock) {
-            acquire_lock(id);
-        }
+        acquire_locks(devices);
     }
 
-    ~TTLockGuard() {
-        // 5. Release Locks (automatically called on exit)
-        release_locks();
-    }
+    ~TTLockGuard() { release_locks(); }
 
 private:
     std::set<int> check_tt_visible_devices() {
@@ -102,21 +168,23 @@ private:
         if (!devices_env) {
             throw std::runtime_error("TT_VISIBLE_DEVICES environment variable is NOT set.");
         }
-        
+
         std::set<int> requested_devices;
         std::string devices_str(devices_env);
         std::stringstream ss(devices_str);
         std::string token;
-        
+
         while (std::getline(ss, token, ',')) {
             // Trim whitespace
             token.erase(0, token.find_first_not_of(" \t\n\r"));
             token.erase(token.find_last_not_of(" \t\n\r") + 1);
-            
+
             if (token.empty()) continue;
-            
+
             try {
-                int device_id = std::stoi(token);
+                std::size_t used = 0;
+                int device_id = std::stoi(token, &used);
+                if (used != token.size()) throw std::runtime_error("Invalid device ID: " + token);
                 if (DEVICE_IDS.find(device_id) == DEVICE_IDS.end()) {
                     throw std::runtime_error("Invalid device ID: " + token + ". Must be among {0, 1, 2, 3}.");
                 }
@@ -125,57 +193,12 @@ private:
                 throw std::runtime_error("TT_VISIBLE_DEVICES must contain comma-separated integers.");
             }
         }
-        
+
         if (requested_devices.empty()) {
             throw std::runtime_error("TT_VISIBLE_DEVICES is empty or invalid.");
         }
-        
+
         return requested_devices;
-    }
-
-    void acquire_lock(int device_id) {
-        std::string lock_pattern = LOCK_DIR + "/tt_lock_" + std::to_string(device_id) + "_*.lock";
-        std::string lock_path = LOCK_DIR + "/tt_lock_" + std::to_string(device_id) + "_" + std::to_string(getpid()) + ".lock";
-
-        // Wait loop to check if any lock file for this device exists
-        while (true) {
-            std::vector<std::string> existing_locks = glob_pattern(lock_pattern);
-            if (existing_locks.empty()) {
-                break;
-            }
-            std::cout << "Waiting for lock on device " << device_id << "..." << std::endl;
-            sleep(LOCK_WAIT_SECONDS);
-        }
-        
-        // Create and open lock file
-        int fd = open(lock_path.c_str(), O_CREAT | O_WRONLY | O_EXCL, 0666);
-        if (fd == -1) {
-            // Race condition: another process created the file
-            acquire_lock(device_id); // Retry
-            return;
-        }
-
-        // Write PID, timestamp, user to file
-        std::string content = std::to_string(getpid()) + "," + 
-                             std::to_string(time(NULL)) + "," + 
-                             get_username();
-        if (write(fd, content.c_str(), content.length()) == -1) {
-            close(fd);
-            unlink(lock_path.c_str());
-            throw std::runtime_error("Could not write to lock file.");
-        }
-
-        // Attempt to acquire exclusive, non-blocking lock
-        if (flock(fd, LOCK_EX | LOCK_NB) == -1) {
-            // Handle race condition: remove file and retry
-            close(fd);
-            unlink(lock_path.c_str());
-            acquire_lock(device_id); // Retry
-            return;
-        }
-        
-        acquired_locks.push_back({device_id, fd, lock_path});
-        std::cout << "Successfully acquired lock on device " << device_id << "." << std::endl;
     }
 };
 
@@ -185,53 +208,22 @@ static TTLockGuard* global_lock_guard = nullptr;
 extern "C" {
     void tt_lock_init() {
         if (!global_lock_guard) {
-            global_lock_guard = new TTLockGuard();
+            try {
+                global_lock_guard = new TTLockGuard();
+            } catch (const std::exception& error) {
+                release_locks();
+                std::cerr << "Error: " << error.what() << std::endl;
+                std::exit(1);
+            }
         }
     }
-    
+
     void tt_lock_cleanup() {
         if (global_lock_guard) {
             delete global_lock_guard;
             global_lock_guard = nullptr;
         }
     }
-} 
-
-// Implementation of helper functions
-void release_locks() {
-    for (auto& lock : acquired_locks) {
-        if (lock.fd != -1) {
-            close(lock.fd); // This releases the lock
-            unlink(lock.path.c_str()); // Remove the file
-            std::cout << "Released lock on device " << lock.device_id << std::endl;
-        }
-    }
-    acquired_locks.clear();
-}
-
-void perform_reset(const std::set<int>& devices) {
-    std::cout << "--- Performing device reset using: " << RESET_COMMAND << " ---" << std::endl;
-    int result = system(RESET_COMMAND.c_str());
-    if (result == 0) {
-        std::cout << "--- Reset complete. ---" << std::endl;
-    } else {
-        std::cerr << "Warning: Reset command exited with code " << result << std::endl;
-    }
-}
-
-// Helper function to perform glob pattern matching
-std::vector<std::string> glob_pattern(const std::string& pattern) {
-    std::vector<std::string> results;
-    glob_t glob_result;
-    
-    if (glob(pattern.c_str(), GLOB_TILDE, NULL, &glob_result) == 0) {
-        for (size_t i = 0; i < glob_result.gl_pathc; ++i) {
-            results.push_back(std::string(glob_result.gl_pathv[i]));
-        }
-    }
-    
-    globfree(&glob_result);
-    return results;
 }
 
 // Helper function to get the current username
@@ -240,12 +232,12 @@ std::string get_username() {
     if (user) {
         return std::string(user);
     }
-    
+
     // Fallback to getpwuid if USER env var is not set
     struct passwd* pw = getpwuid(getuid());
     if (pw) {
         return std::string(pw->pw_name);
     }
-    
+
     return "unknown";
 }

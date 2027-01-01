@@ -2,18 +2,14 @@
 """
 Standalone CLI entry point script for tt-lock commands.
 """
+import subprocess
 import sys
 import time
-import os
-import subprocess
+from datetime import timedelta
 from pathlib import Path
-from datetime import datetime, timedelta
 
-# Constants (duplicated from __init__.py to make this standalone)
-LOCK_DIR = Path("/tmp")
-DEVICE_IDS = {0, 1, 2, 3}
-LOCK_WAIT_SECONDS = 5
-RESET_COMMAND = "tt-smi -r"
+import tt_lock
+
 
 def get_lock_info(lock_file: Path):
     """Reads PID, timestamp, and user from a lock file."""
@@ -35,94 +31,43 @@ def tt_lock_show():
     print("-" * 50)
 
     current_time = time.time()
-    found_locks = False
+    busy = 0
 
-    for device_id in sorted(DEVICE_IDS):
-        lock_files = list(LOCK_DIR.glob(f"tt_lock_{device_id}_*.lock"))
-        
+    for device_id in sorted(tt_lock.DEVICE_IDS):
+        lock_files = list(tt_lock.LOCK_DIR.glob(f"tt_lock_{device_id}_*.lock"))
+
         if lock_files:
             lock_file = lock_files[0]
             info = get_lock_info(lock_file)
-            found_locks = True
-            
+            busy += 1
+
             if info:
                 pid, start_time, user = info
                 duration = timedelta(seconds=int(current_time - start_time))
                 print(f"{device_id:<8}{pid:<8}{user:<12}{str(duration):<12}")
             else:
                 print(f"{device_id:<8}{'ERROR':<8}{'N/A':<12}{'N/A':<12}")
+        elif tt_lock.guard_busy(device_id):
+            busy += 1
+            print(f"{device_id:<8}{'BUSY':<8}{'-':<12}{'-':<12}")
         else:
             print(f"{device_id:<8}{'FREE':<8}{'-':<12}{'-':<12}")
-            
-    if not found_locks:
+
+    if not busy:
         print("\n✅ All devices are currently FREE.")
     else:
-        print(f"\n🔒 {len([d for d in DEVICE_IDS if list(LOCK_DIR.glob(f'tt_lock_{d}_*.lock'))])} device(s) locked")
-        
+        print(f"🔒 {busy} device(s) locked")
+
     print("-" * 50)
 
 def tt_lock_reset():
-    """Acquires locks on all devices (0-3), then runs tt-smi -r."""
-    print("## 🔄 Device Reset Utility")
-    print("Acquiring locks on devices 0, 1, 2, 3 for reset...")
-
-    acquired_locks = []
+    """Use the same all-device reservation as python -m tt_lock."""
     try:
-        # Acquire locks on all devices
-        for device_id in sorted(DEVICE_IDS):
-            # Wait loop to check if any lock file for this device exists
-            while True:
-                existing_locks = list(LOCK_DIR.glob(f"tt_lock_{device_id}_*.lock"))
-                if not existing_locks:
-                    break
-                print(f"Waiting for lock on device {device_id}...")
-                time.sleep(LOCK_WAIT_SECONDS)
-            
-            # Acquire lock
-            try:
-                import fcntl
-                lock_file = LOCK_DIR / f"tt_lock_{device_id}_{os.getpid()}.lock"
-                f = open(lock_file, 'w')
-                import getpass
-                username = getpass.getuser()
-                f.write(f"{os.getpid()},{time.time()},{username}")
-                f.flush()
-                fcntl.lockf(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                acquired_locks.append((lock_file, f))
-                print(f"✓ Acquired lock on device {device_id}")
-            except Exception as e:
-                print(f"Failed to acquire lock on device {device_id}: {e}")
-                raise
-        
-        print("\n✓ All devices locked. Executing reset command...")
-        print(f"Executing: {RESET_COMMAND}")
-        try:
-            result = subprocess.run(RESET_COMMAND.split(), capture_output=True, text=True, timeout=30)
-            if result.returncode == 0:
-                print("✓ Device reset successful.")
-            else:
-                print(f"Warning: Reset command exited with code {result.returncode}")
-                if result.stderr:
-                    print(f"Error output: {result.stderr}")
-        except subprocess.TimeoutExpired:
-            print("Warning: Reset command timed out")
-        except FileNotFoundError:
-            print(f"Warning: Command '{RESET_COMMAND}' not found. Skipping reset.")
-        except Exception as e:
-            print(f"Warning: Reset command failed: {e}")
-    
-    finally:
-        # Always release locks
-        print("\nReleasing locks...")
-        for lock_file, file_handle in acquired_locks:
-            try:
-                if file_handle:
-                    file_handle.close()
-                if lock_file.exists():
-                    lock_file.unlink()
-                print(f"Released lock: {lock_file.name}")
-            except Exception as e:
-                print(f"Warning: Could not remove lock file {lock_file.name}: {e}")
+        tt_lock.perform_reset()
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        sys.exit(f"Reset failed: {exc}")
+    print("Device reset successful.")
+
 
 def main_cli():
     """Entry point for the tt-lock command-line tool."""
